@@ -1,0 +1,66 @@
+# pytest-patchmiss
+
+Tells you when a test patched the wrong place and the real function ran anyway.
+
+```python
+# shop/orders.py
+from shop.mail import send          # orders now has its own "send"
+
+def place_order():
+    return send("a@example.com")
+
+# test_orders.py
+def test_order():
+    with mock.patch("shop.mail.send"):   # replaces the name in shop.mail only
+        place_order()                    # the real send() still runs
+```
+
+This test passes. With the plugin installed, pytest also says:
+
+```
+PatchMissWarning: patch of 'shop.mail.send' missed: the real function ran, called from shop/orders.py:5 in place_order. shop.orders holds its own reference, so patch 'shop.orders.send' as well or instead
+```
+
+It does not guess from your source. While a patch is active it watches for
+calls to the function that was replaced, and reports only calls that really
+happened and came from your code.
+
+## Install
+
+```
+pip install .
+```
+
+pytest picks it up by itself. It follows `mock.patch`, `patch.object`,
+`patch.multiple`, `mocker.patch` and `monkeypatch.setattr`.
+
+## Options
+
+- `--patchmiss=warn` (default), `fail` or `off`. The same values work as the
+  `patchmiss` ini setting.
+- `@pytest.mark.allow_real_calls` silences one test that means to reach the
+  real function.
+
+## When it stays quiet on purpose
+
+- The call comes from a test file, `conftest.py`, or a `tests` or `test` folder.
+- The mock or replacement delegates to the original (`wraps=`, `side_effect=`,
+  or a fake that calls it).
+- One object was patched (`patch.object(client, "get")`) and another instance
+  ran the real method.
+- A generator or coroutine created before the patch is resumed during it.
+
+## What it cannot see
+
+- A miss only shows up if the test actually runs that call.
+- Only the direct caller is checked. A real function handed to a library, a
+  thread pool that already existed, or `asyncio.run(f())` is not attributed to
+  your code.
+- Functions defined inside other functions share one code object and are not
+  watched. Neither are patched classes or C types.
+- It uses `sys.setprofile`. If another profiler is already installed it leaves
+  it alone and says so in the summary.
+
+Tested on Python 3.9, 3.10, 3.12, 3.13 and 3.15.
+
+MIT license.

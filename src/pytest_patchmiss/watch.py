@@ -1,0 +1,182 @@
+"""Notice when a function runs while a test believes it is patched out.
+
+`from mail import send` copies the function into the importing module. A later
+patch of `mail.send` replaces the name in `mail` only, so the importing module
+keeps calling the real function. Rather than guess from the source, this
+watches the patch window with a profile hook and reports a call only when
+project code really did run the original.
+"""
+import fnmatch
+import inspect
+import sys
+import sysconfig
+import threading
+import types
+
+_RESUMABLE = (inspect.CO_GENERATOR | inspect.CO_COROUTINE
+              | inspect.CO_ASYNC_GENERATOR)
+_STDLIB = tuple({sysconfig.get_path(k) for k in ("stdlib", "platstdlib")})
+
+
+class Finding:
+    def __init__(self, target, filename, line, function, module, aliases):
+        self.target = target
+        self.filename = filename
+        self.line = line
+        self.function = function
+        self.module = module
+        self.aliases = aliases
+
+    def __str__(self):
+        text = "patch of %r missed: the real function ran, called from %s:%d in %s" % (
+            self.target, self.filename, self.line, self.function)
+        if self.aliases:
+            names = ", ".join(repr("%s.%s" % (self.module, a)) for a in self.aliases)
+            return text + ". %s holds its own reference, so patch %s as well or instead" % (
+                self.module, names)
+        return text + ". The caller kept a reference taken before the patch"
+
+
+class _Watch:
+    def __init__(self, target, original, replacement):
+        self.target = target
+        self.original = original
+        self.builtin = not isinstance(original, types.FunctionType)
+        self.wrappers = set()
+        self.code = None
+        if not self.builtin:
+            function = original
+            # A decorator's wrapper code is shared by everything it decorates,
+            # so watch the innermost function and look past the wrappers.
+            while isinstance(getattr(function, "__wrapped__", None), types.FunctionType):
+                self.wrappers.add(function.__code__)
+                function = function.__wrapped__
+            self.code = function.__code__
+        replacement = getattr(replacement, "__func__", replacement)
+        self.replacement = getattr(replacement, "__code__", None)
+
+    def matches(self, frame, event, arg):
+        if event == "c_call":
+            # A bound method is a new object on every lookup: compare parts.
+            return (self.builtin and arg.__name__ == self.original.__name__
+                    and getattr(arg, "__self__", None) is self.original.__self__)
+        if event != "call" or frame.f_code is not self.code:
+            return False
+        # A generator or coroutine reports "call" again on every resume. One
+        # created before the patch is not a missed call.
+        return (not self.code.co_flags & _RESUMABLE
+                or frame.f_lineno == self.code.co_firstlineno)
+
+
+def watchable(owner, value):
+    """Only plain functions reached through a module or class can be judged.
+
+    Patching one object leaves every other instance calling the real method, on
+    purpose. Nested functions share one code object, so they cannot be told
+    apart either.
+    """
+    if not isinstance(owner, (types.ModuleType, type)):
+        return None
+    value = getattr(value, "__func__", value)
+    if isinstance(value, types.BuiltinFunctionType):
+        return value
+    if isinstance(value, types.FunctionType):
+        if "<locals>" not in inspect.unwrap(value).__qualname__:
+            return value
+    return None
+
+
+class Watcher:
+    def __init__(self, root, test_patterns):
+        self.root = str(root).rstrip("/\\")
+        self.test_patterns = list(test_patterns) + ["conftest.py"]
+        self.active = {}
+        self.findings = {}
+        self.enabled = True
+        self.blocked = False
+        self._installed = False
+
+    def start(self, key, owner, name, original, replacement):
+        original = watchable(owner, original)
+        if not self.enabled or original is None or replacement is original:
+            return
+        prefix = getattr(owner, "__module__", None)
+        qualname = (owner.__name__ if prefix is None
+                    else "%s.%s" % (prefix, owner.__qualname__))
+        self.active[key] = _Watch("%s.%s" % (qualname, name), original, replacement)
+        self._install()
+
+    def stop(self, key):
+        self.active.pop(key, None)
+        if not self.active:
+            self._uninstall()
+
+    def _install(self):
+        if self._installed:
+            return
+        if sys.getprofile() is not None:
+            self.blocked = True  # another profiler owns the hook; leave it
+            return
+        self._installed = True
+        self._thread_hook = getattr(threading, "_profile_hook", None)
+        threading.setprofile(self._profile)
+        sys.setprofile(self._profile)
+
+    def _uninstall(self):
+        if not self._installed:
+            return
+        self._installed = False
+        threading.setprofile(self._thread_hook)
+        if sys.getprofile() == self._profile:
+            sys.setprofile(None)
+
+    def _profile(self, frame, event, arg):
+        if event not in ("call", "c_call") or not self._installed:
+            return
+        for watch in list(self.active.values()):
+            if watch.matches(frame, event, arg):
+                self._record(watch, frame if event == "c_call" else frame.f_back)
+
+    def _record(self, watch, caller):
+        while caller is not None and caller.f_code in watch.wrappers:
+            caller = caller.f_back
+        if caller is None or not self._is_product_code(caller, watch.target):
+            return
+        frame = caller
+        while frame is not None:  # the replacement may delegate on purpose
+            if frame.f_code is watch.replacement:
+                return
+            frame = frame.f_back
+        scope = caller.f_globals
+        aliases = sorted(n for n, v in list(scope.items()) if v is watch.original)
+        finding = Finding(watch.target, self._short(caller.f_code.co_filename),
+                          caller.f_lineno, caller.f_code.co_name,
+                          scope.get("__name__", "?"), aliases)
+        self.findings[(finding.target, finding.filename, finding.line)] = finding
+
+    def _is_product_code(self, frame, target):
+        filename = frame.f_code.co_filename
+        if filename.startswith("<"):
+            return False
+        parts = filename.replace("\\", "/").split("/")
+        if parts[-1] == "conftest.py" or "tests" in parts[:-1] or "test" in parts[:-1]:
+            return False
+        if any(fnmatch.fnmatch(parts[-1], p) for p in self.test_patterns):
+            return False
+        installed = "site-packages" in parts or "dist-packages" in parts
+        if self._under_root(filename) and not installed:
+            return True
+        # An installed (not editable) copy of the package being patched.
+        package = str(frame.f_globals.get("__name__", "")).split(".")[0]
+        stdlib = filename.startswith(_STDLIB) and not installed
+        return not stdlib and package == target.split(".")[0]
+
+    def _under_root(self, filename):
+        return filename.startswith((self.root + "/", self.root + "\\"))
+
+    def _short(self, filename):
+        return filename[len(self.root) + 1:] if self._under_root(filename) else filename
+
+    def drain(self):
+        found, self.findings = list(self.findings.values()), {}
+        return found

@@ -1,0 +1,188 @@
+import pytest
+
+pytest_plugins = ["pytester"]
+
+MAIL = """
+import time
+
+SENT = []
+
+def send(to):
+    SENT.append(to)
+    return "real"
+"""
+
+ORDERS = """
+from time import sleep
+from shop import mail
+from shop.mail import send
+
+def place_order():
+    return send("a@example.com")
+
+def place_order_late_bound():
+    return mail.send("a@example.com")
+
+def wait():
+    sleep(0)
+"""
+
+
+@pytest.fixture
+def shop(pytester):
+    package = pytester.path / "shop"
+    package.mkdir()
+    (package / "__init__.py").write_text("")
+    (package / "mail.py").write_text(MAIL)
+    (package / "orders.py").write_text(ORDERS)
+    pytester.syspathinsert()
+    return pytester
+
+
+def run(shop, body, *args):
+    shop.makepyfile(test_orders="from unittest import mock\nimport pytest\n"
+                    "from shop import mail, orders\n" + body)
+    return shop.runpytest_subprocess("-p", "no:cacheprovider", *args)
+
+
+MISSED = "*patch of 'shop.mail.send' missed*orders.py:7 in place_order*"
+
+
+@pytest.mark.parametrize("body", [
+    "def test_a():\n    with mock.patch('shop.mail.send'):\n        orders.place_order()\n",
+    "@mock.patch('shop.mail.send')\ndef test_a(send):\n    orders.place_order()\n    send.assert_not_called()\n",
+    "@mock.patch.object(mail, 'send', autospec=True)\ndef test_a(send):\n    orders.place_order()\n",
+    "def test_a():\n    p = mock.patch('shop.mail.send')\n    p.start()\n    orders.place_order()\n    p.stop()\n",
+    "def test_a(monkeypatch):\n    monkeypatch.setattr(mail, 'send', lambda to: 'fake')\n    orders.place_order()\n",
+    "def test_a(monkeypatch):\n    monkeypatch.setattr('shop.mail.send', lambda to: 'fake')\n    orders.place_order()\n",
+])
+def test_reports_the_module_that_kept_the_real_function(shop, body):
+    result = run(shop, body)
+    result.assert_outcomes(passed=1, warnings=1)
+    result.stdout.fnmatch_lines([MISSED + "patch 'shop.orders.send'*"])
+
+
+@pytest.mark.parametrize("body", [
+    # the right target
+    "def test_a():\n    with mock.patch('shop.orders.send'):\n        orders.place_order()\n",
+    # the code looks the name up at call time
+    "def test_a():\n    with mock.patch('shop.mail.send'):\n        orders.place_order_late_bound()\n",
+    # the test itself calls the reference it saved
+    "def test_a():\n    real = mail.send\n    with mock.patch('shop.mail.send'):\n        real('x')\n",
+    # deliberate delegation through the mock or the replacement
+    "def test_a():\n    with mock.patch('shop.mail.send', wraps=mail.send):\n        orders.place_order_late_bound()\n",
+    "def test_a():\n    with mock.patch('shop.mail.send', side_effect=mail.send):\n        orders.place_order_late_bound()\n",
+    "def test_a(monkeypatch):\n    monkeypatch.setattr(mail, 'send', lambda to: orders.place_order())\n    mail.send('x')\n",
+    # after the patch ends
+    "def test_a():\n    with mock.patch('shop.mail.send'):\n        pass\n    orders.place_order()\n",
+    "def test_a(monkeypatch):\n    with monkeypatch.context() as m:\n        m.setattr(mail, 'send', None)\n    orders.place_order()\n",
+    # opted out
+    "@pytest.mark.allow_real_calls\ndef test_a():\n    with mock.patch('shop.mail.send'):\n        orders.place_order()\n",
+])
+def test_stays_quiet(shop, body):
+    result = run(shop, body)
+    result.assert_outcomes(passed=1)
+    result.stdout.no_fnmatch_line("*missed*")
+
+
+def test_builtin_function_imported_by_name(shop):
+    result = run(shop, "def test_a():\n    with mock.patch('time.sleep'):\n        orders.wait()\n")
+    result.stdout.fnmatch_lines(["*'time.sleep' missed*in wait*patch 'shop.orders.sleep'*"])
+
+
+def test_one_instance_patched_leaves_others_alone(shop):
+    (shop.path / "shop" / "client.py").write_text(
+        "class Client:\n    def get(self):\n        return 1\n\n"
+        "def fetch():\n    return Client().get()\n")
+    result = run(shop, "from shop import client\ndef test_a():\n"
+                 "    with mock.patch.object(client.Client(), 'get'):\n        client.fetch()\n")
+    result.stdout.no_fnmatch_line("*missed*")
+
+
+def test_method_saved_before_a_class_patch(shop):
+    (shop.path / "shop" / "client.py").write_text(
+        "class Client:\n    def get(self):\n        return 1\n\n"
+        "GET = Client.get\n\ndef fetch():\n    return GET(Client())\n")
+    result = run(shop, "from shop import client\ndef test_a():\n"
+                 "    with mock.patch.object(client.Client, 'get'):\n        client.fetch()\n")
+    result.stdout.fnmatch_lines(["*'shop.client.Client.get' missed*patch 'shop.client.GET'*"])
+
+
+def test_decorated_functions_are_told_apart(shop):
+    (shop.path / "shop" / "deco.py").write_text(
+        "import functools\n\ndef logged(f):\n    @functools.wraps(f)\n"
+        "    def inner(*a):\n        return f(*a)\n    return inner\n\n"
+        "@logged\ndef one():\n    return 1\n\n@logged\ndef two():\n    return 2\n")
+    (shop.path / "shop" / "use.py").write_text(
+        "from shop.deco import one, two\n\ndef first():\n    return one()\n\n"
+        "def second():\n    return two()\n")
+    head = "from shop import use\ndef test_a():\n    with mock.patch('shop.deco.one'):\n"
+    run(shop, head + "        use.second()\n").stdout.no_fnmatch_line("*missed*")
+    run(shop, head + "        use.first()\n").stdout.fnmatch_lines(
+        ["*'shop.deco.one' missed*in first*patch 'shop.use.one'*"])
+
+
+def test_call_from_a_thread_started_during_the_patch(shop):
+    result = run(shop, "import threading\ndef test_a():\n"
+                 "    with mock.patch('shop.mail.send'):\n"
+                 "        t = threading.Thread(target=orders.place_order)\n"
+                 "        t.start()\n        t.join()\n")
+    result.stdout.fnmatch_lines([MISSED])
+
+
+def test_fail_mode_and_off(shop):
+    body = "def test_a():\n    with mock.patch('shop.mail.send'):\n        orders.place_order()\n"
+    result = run(shop, body, "--patchmiss=fail")
+    result.assert_outcomes(failed=1)
+    result.stdout.fnmatch_lines([MISSED])
+    assert result.ret == 1
+    result = run(shop, body, "--patchmiss=off")
+    result.assert_outcomes(passed=1)
+
+
+def test_ini_setting_and_bad_value(shop):
+    body = "def test_a():\n    with mock.patch('shop.mail.send'):\n        orders.place_order()\n"
+    shop.makeini("[pytest]\npatchmiss = fail\n")
+    run(shop, body).assert_outcomes(failed=1)
+    shop.makeini("[pytest]\npatchmiss = loud\n")
+    assert run(shop, body).ret == 4
+
+
+def test_patch_in_a_fixture_and_unittest_class(shop):
+    result = run(shop, "import unittest\n"
+                 "@pytest.fixture\ndef fake():\n    with mock.patch('shop.mail.send') as m:\n        yield m\n"
+                 "def test_a(fake):\n    orders.place_order()\n"
+                 "class T(unittest.TestCase):\n    def setUp(self):\n"
+                 "        p = mock.patch('shop.mail.send')\n        p.start()\n        self.addCleanup(p.stop)\n"
+                 "    def test_b(self):\n        orders.place_order()\n", "--patchmiss=fail")
+    result.assert_outcomes(failed=2)
+
+
+def test_existing_profiler_is_left_alone(shop):
+    result = run(shop, "import sys\ndef test_a():\n    seen = []\n"
+                 "    hook = lambda *a: None\n    sys.setprofile(hook)\n"
+                 "    with mock.patch('shop.mail.send'):\n        orders.place_order()\n"
+                 "    assert sys.getprofile() is hook\n    sys.setprofile(None)\n")
+    result.assert_outcomes(passed=1)
+    result.stdout.fnmatch_lines(["*another profiler was active*"])
+
+
+def test_generators_and_coroutines(shop):
+    (shop.path / "shop" / "gen.py").write_text(
+        "def rows():\n    yield 1\n    yield 2\n\n"
+        "async def fetch():\n    return 1\n")
+    (shop.path / "shop" / "read.py").write_text(
+        "import asyncio\nfrom shop.gen import rows, fetch\n\n"
+        "def started():\n    it = rows()\n    next(it)\n    return it\n\n"
+        "def finish(it):\n    return list(it)\n\n"
+        "def new():\n    return list(rows())\n\n"
+        "async def go():\n    return await fetch()\n\n"
+        "def run():\n    return asyncio.run(go())\n")
+    head = "from shop import read\ndef test_a():\n    it = read.started()\n"
+    patch = "    with mock.patch('shop.gen.%s'):\n        %s\n"
+    result = run(shop, head + patch % ("rows", "read.finish(it)"))
+    result.stdout.no_fnmatch_line("*missed*")
+    run(shop, head + patch % ("rows", "read.new()")).stdout.fnmatch_lines(
+        ["*'shop.gen.rows' missed*in new*"])
+    run(shop, head + patch % ("fetch", "read.run()")).stdout.fnmatch_lines(
+        ["*'shop.gen.fetch' missed*in go*"])

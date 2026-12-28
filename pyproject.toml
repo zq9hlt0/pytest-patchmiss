@@ -1,0 +1,23 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "pytest-patchmiss"
+version = "0.1.0"
+description = "Tells you when a test patched the wrong place and the real function ran anyway"
+readme = "README.md"
+requires-python = ">=3.9"
+license = "MIT"
+keywords = ["pytest", "mock", "monkeypatch", "testing"]
+classifiers = ["Framework :: Pytest", "Topic :: Software Development :: Testing"]
+dependencies = ["pytest>=7"]
+
+[project.entry-points.pytest11]
+patchmiss = "pytest_patchmiss.plugin"
+
+[project.urls]
+Source = "https://github.com/zq9hlt0/pytest-patchmiss"
+
+[tool.hatch.build.targets.sdist]
+include = ["src", "tests", "README.md", "LICENSE"]
