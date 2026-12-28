@@ -202,3 +202,104 @@ def test_mocker_fixture(shop):
                  "    orders.place_order()\n", "--patchmiss=fail")
     result.assert_outcomes(failed=1)
     result.stdout.fnmatch_lines([MISSED])
+
+
+@pytest.mark.parametrize("args", [
+    ["-W", "error"],
+    ["-o", "filterwarnings=error"],
+])
+def test_warnings_as_errors_fail_the_test_not_the_run(shop, args):
+    body = ("def test_a():\n    with mock.patch('shop.mail.send'):\n"
+            "        orders.place_order()\ndef test_b():\n    pass\n")
+    result = run(shop, body, *args)
+    result.assert_outcomes(passed=1, failed=1)
+    result.stdout.fnmatch_lines([MISSED])
+    result.stdout.no_fnmatch_line("*INTERNALERROR*")
+    assert result.ret == 1
+
+
+def test_patching_one_modules_copy_leaves_other_modules_alone(shop):
+    (shop.path / "shop" / "billing.py").write_text(
+        "import time\nfrom shop.mail import send\n\n"
+        "def bill():\n    time.sleep(0)\n    return send('b')\n")
+    result = run(shop, "from shop import billing\ndef test_a():\n"
+                 "    with mock.patch('shop.orders.send'), mock.patch('shop.orders.sleep'):\n"
+                 "        orders.place_order()\n        orders.wait()\n"
+                 "        billing.bill()\n", "--patchmiss=fail")
+    result.assert_outcomes(passed=1)
+
+
+def test_a_second_name_in_the_patched_module_is_still_a_miss(shop):
+    (shop.path / "shop" / "two.py").write_text(
+        "from shop.mail import send\nfrom shop.mail import send as notify\n\n"
+        "def go():\n    return notify('a')\n")
+    result = run(shop, "from shop import two\ndef test_a():\n"
+                 "    with mock.patch('shop.two.send'):\n        two.go()\n")
+    result.stdout.fnmatch_lines(["*'shop.two.send' missed*in go*patch 'shop.two.notify'*"])
+
+
+MODELS = """
+class Base:
+    def save(self):
+        return 1
+
+    @classmethod
+    def make(cls):
+        return cls()
+
+class User(Base):
+    pass
+
+class Order(Base):
+    pass
+
+class Borrow:
+    save = Base.save
+
+SAVE = Base.save
+MAKE_USER = User.make
+MAKE_ORDER = Order.make
+
+def order():
+    return Order().save()
+
+def saved_order():
+    return SAVE(Order())
+
+def saved_user():
+    return SAVE(User())
+
+def made_order():
+    return MAKE_ORDER()
+
+def made_user():
+    return MAKE_USER()
+
+def base():
+    return Base().save()
+"""
+
+
+@pytest.mark.parametrize("target, call, missed", [
+    ("User.save", "order", False),
+    ("User.save", "saved_order", False),
+    ("User.save", "saved_user", True),
+    ("User.make", "made_order", False),
+    ("User.make", "made_user", True),
+    ("Borrow.save", "base", False),
+    ("Base.save", "saved_order", True),
+])
+def test_inherited_methods_are_judged_by_receiver(shop, target, call, missed):
+    (shop.path / "shop" / "models.py").write_text(MODELS)
+    result = run(shop, "from shop import models\ndef test_a():\n"
+                 "    with mock.patch.object(models.%s, %r):\n        models.%s()\n"
+                 % (*target.split("."), call), "--patchmiss=fail")
+    result.assert_outcomes(**({"failed": 1} if missed else {"passed": 1}))
+
+
+def test_os_functions_count_os_as_their_home(shop):
+    (shop.path / "shop" / "files.py").write_text(
+        "from os import getcwd\n\ndef where():\n    return getcwd()\n")
+    result = run(shop, "from shop import files\ndef test_a():\n"
+                 "    with mock.patch('os.getcwd', return_value='/'):\n        files.where()\n")
+    result.stdout.fnmatch_lines(["*'os.getcwd' missed*in where*"])

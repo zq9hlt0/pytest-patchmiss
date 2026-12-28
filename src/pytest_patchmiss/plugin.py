@@ -94,7 +94,15 @@ class PatchMiss:
             report.outcome = "failed"
             report.longrepr = message
         elif self.mode == "warn":
-            item.warn(PatchMissWarning(message))
+            try:
+                item.warn(PatchMissWarning(message))
+            except PatchMissWarning:
+                # -W error: fail this test. Raising here would abort the run.
+                if report.outcome == "passed":
+                    report.outcome = "failed"
+                    report.longrepr = message
+                else:
+                    report.sections.append(("patchmiss", message))
         else:
             report.sections.append(("patchmiss", message))
 

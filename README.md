@@ -37,7 +37,7 @@ pytest picks it up by itself. It follows `mock.patch`, `patch.object`,
 ## Options
 
 - `--patchmiss=warn` (default), `fail` or `off`. The same values work as the
-  `patchmiss` ini setting.
+  `patchmiss` ini setting. With `-W error`, a reported test fails.
 - `@pytest.mark.allow_real_calls` silences one test that means to reach the
   real function.
 
@@ -49,6 +49,9 @@ pytest picks it up by itself. It follows `mock.patch`, `patch.object`,
 - One object was patched (`patch.object(client, "get")`) and another instance
   ran the real method.
 - A generator or coroutine created before the patch is resumed during it.
+- You patched one module's copy (`shop.orders.send`) and other modules use
+  their own.
+- You patched an inherited method on one class and another class ran it.
 
 ## What it cannot see
 
@@ -58,6 +61,12 @@ pytest picks it up by itself. It follows `mock.patch`, `patch.object`,
   your code.
 - Functions defined inside other functions share one code object and are not
   watched. Neither are patched classes or C types.
+- Functions wrapped by `functools.lru_cache` or `functools.cache`, and
+  `functools.partial` objects, are not watched. A missed patch of one passes
+  silently.
+- A function patched somewhere other than where it is defined (a re-export) is
+  only checked against calls from the module you patched.
+- `monkeypatch.setattr` on an inherited method is not watched.
 - It uses `sys.setprofile`. If another profiler is already installed it leaves
   it alone and says so in the summary.
 

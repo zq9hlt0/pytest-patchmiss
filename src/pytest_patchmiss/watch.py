@@ -8,6 +8,7 @@ project code really did run the original.
 """
 import fnmatch
 import inspect
+import os
 import sys
 import sysconfig
 import threading
@@ -37,9 +38,23 @@ class Finding:
         return text + ". The caller kept a reference taken before the patch"
 
 
+def _defines(owner, name, function):
+    """Is owner.name the place this function was defined?"""
+    if getattr(function, "__name__", None) != name:
+        return False
+    module = getattr(function, "__module__", None)
+    if isinstance(owner, type):
+        return (module == owner.__module__
+                and function.__qualname__ == "%s.%s" % (owner.__qualname__, name))
+    # os.remove and friends really live in posix or nt.
+    return module == owner.__name__ or (owner is os and module in ("posix", "nt"))
+
+
 class _Watch:
-    def __init__(self, target, original, replacement):
+    def __init__(self, target, owner, name, original, replacement):
         self.target = target
+        self.owner = owner
+        self.defines = _defines(owner, name, original)
         self.original = original
         self.builtin = not isinstance(original, types.FunctionType)
         self.wrappers = set()
@@ -62,10 +77,20 @@ class _Watch:
                     and getattr(arg, "__self__", None) is self.original.__self__)
         if event != "call" or frame.f_code is not self.code:
             return False
+        if not self.defines and isinstance(self.owner, type):
+            # An inherited or borrowed method: other classes run it rightly.
+            if not self._receiver_is_owner(frame):
+                return False
         # A generator or coroutine reports "call" again on every resume. One
         # created before the patch is not a missed call.
         return (not self.code.co_flags & _RESUMABLE
                 or frame.f_lineno == self.code.co_firstlineno)
+
+    def _receiver_is_owner(self, frame):
+        if not self.code.co_argcount:
+            return False
+        first = frame.f_locals.get(self.code.co_varnames[0])
+        return first is self.owner or type(first) is self.owner
 
 
 def watchable(owner, value):
@@ -103,7 +128,8 @@ class Watcher:
         prefix = getattr(owner, "__module__", None)
         qualname = (owner.__name__ if prefix is None
                     else "%s.%s" % (prefix, owner.__qualname__))
-        self.active[key] = _Watch("%s.%s" % (qualname, name), original, replacement)
+        self.active[key] = _Watch("%s.%s" % (qualname, name), owner, name,
+                                  original, replacement)
         self._install()
 
     def stop(self, key):
@@ -149,6 +175,11 @@ class Watcher:
             frame = frame.f_back
         scope = caller.f_globals
         aliases = sorted(n for n, v in list(scope.items()) if v is watch.original)
+        if not watch.defines and isinstance(watch.owner, types.ModuleType):
+            # The test patched one module's copy of a function. Other modules
+            # using their own copy is expected; only this module's can miss.
+            if scope is not watch.owner.__dict__ or not aliases:
+                return
         finding = Finding(watch.target, self._short(caller.f_code.co_filename),
                           caller.f_lineno, caller.f_code.co_name,
                           scope.get("__name__", "?"), aliases)
