@@ -303,3 +303,37 @@ def test_os_functions_count_os_as_their_home(shop):
     result = run(shop, "from shop import files\ndef test_a():\n"
                  "    with mock.patch('os.getcwd', return_value='/'):\n        files.where()\n")
     result.stdout.fnmatch_lines(["*'os.getcwd' missed*in where*"])
+
+
+@pytest.mark.parametrize("module, source, target, call", [
+    ("os_use", "from os.path import exists\n\ndef go():\n    return exists('/')\n",
+     "os.path.exists", "os_use.go()"),
+    ("heap_use", "from heapq import heappush\n\ndef go():\n    heappush([], 1)\n",
+     "heapq.heappush", "heap_use.go()"),
+    ("alias_use", "from shop.impl import public\n\ndef go():\n    return public()\n",
+     "shop.impl.public", "alias_use.go()"),
+])
+def test_reexports_and_aliases_are_still_reported(shop, module, source, target, call):
+    (shop.path / "shop" / "impl.py").write_text(
+        "def _impl():\n    return 1\n\npublic = _impl\n")
+    (shop.path / "shop" / (module + ".py")).write_text(source)
+    result = run(shop, "from shop import %s\ndef test_a():\n"
+                 "    with mock.patch(%r):\n        %s\n" % (module, target, call),
+                 "--patchmiss=fail")
+    result.assert_outcomes(failed=1)
+    # os.path is really posixpath or ntpath, and is named that way.
+    name = target.rsplit(".", 1)[1]
+    result.stdout.fnmatch_lines(["*.%s' missed*in go*" % name])
+
+
+def test_right_target_stays_quiet_in_a_package_outside_the_rootdir(shop):
+    (shop.path / "shop" / "billing.py").write_text(
+        "from shop.mail import send\n\ndef bill():\n    return send('b')\n")
+    project = shop.path / "proj"
+    project.mkdir()
+    (project / "test_b.py").write_text(
+        "from unittest import mock\nfrom shop import billing, orders\n"
+        "def test_a():\n    with mock.patch('shop.orders.send'):\n        billing.bill()\n")
+    result = shop.runpytest_subprocess(
+        "-p", "no:cacheprovider", "--patchmiss=fail", "--rootdir", str(project), str(project))
+    result.assert_outcomes(passed=1)

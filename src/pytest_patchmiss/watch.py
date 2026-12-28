@@ -8,7 +8,6 @@ project code really did run the original.
 """
 import fnmatch
 import inspect
-import os
 import sys
 import sysconfig
 import threading
@@ -39,15 +38,14 @@ class Finding:
 
 
 def _defines(owner, name, function):
-    """Is owner.name the place this function was defined?"""
-    if getattr(function, "__name__", None) != name:
-        return False
-    module = getattr(function, "__module__", None)
+    """Is this patched place where the function lives, under any name?"""
     if isinstance(owner, type):
-        return (module == owner.__module__
+        return (getattr(function, "__name__", None) == name
+                and getattr(function, "__module__", None) == owner.__module__
                 and function.__qualname__ == "%s.%s" % (owner.__qualname__, name))
-    # os.remove and friends really live in posix or nt.
-    return module == owner.__name__ or (owner is os and module in ("posix", "nt"))
+    if isinstance(function, types.FunctionType):
+        return inspect.unwrap(function).__globals__ is owner.__dict__
+    return getattr(function, "__module__", None) == owner.__name__
 
 
 class _Watch:
@@ -175,9 +173,11 @@ class Watcher:
             frame = frame.f_back
         scope = caller.f_globals
         aliases = sorted(n for n, v in list(scope.items()) if v is watch.original)
-        if not watch.defines and isinstance(watch.owner, types.ModuleType):
-            # The test patched one module's copy of a function. Other modules
-            # using their own copy is expected; only this module's can miss.
+        if (not watch.defines and isinstance(watch.owner, types.ModuleType)
+                and self._is_project_module(watch.owner, scope)):
+            # The test patched one of your modules' copy of an imported
+            # function. Other modules using their own copy is expected. The
+            # stdlib and installed packages re-export, so those still count.
             if scope is not watch.owner.__dict__ or not aliases:
                 return
         finding = Finding(watch.target, self._short(caller.f_code.co_filename),
@@ -201,6 +201,16 @@ class Watcher:
         package = str(frame.f_globals.get("__name__", "")).split(".")[0]
         stdlib = filename.startswith(_STDLIB) and not installed
         return not stdlib and package == target.split(".")[0]
+
+    def _is_project_module(self, module, caller_scope):
+        filename = getattr(module, "__file__", None) or ""
+        parts = filename.replace("\\", "/").split("/")
+        installed = "site-packages" in parts or "dist-packages" in parts
+        if self._under_root(filename) and not installed:
+            return True
+        # An installed copy of your own package.
+        caller = str(caller_scope.get("__name__", ""))
+        return module.__name__.split(".")[0] == caller.split(".")[0]
 
     def _under_root(self, filename):
         return filename.startswith((self.root + "/", self.root + "\\"))

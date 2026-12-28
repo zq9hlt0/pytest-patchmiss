@@ -49,9 +49,13 @@ pytest picks it up by itself. It follows `mock.patch`, `patch.object`,
 - One object was patched (`patch.object(client, "get")`) and another instance
   ran the real method.
 - A generator or coroutine created before the patch is resumed during it.
-- You patched one module's copy (`shop.orders.send`) and other modules use
-  their own.
+- You patched one of your modules' copy of an imported function
+  (`shop.orders.send`) and other modules use their own.
 - You patched an inherited method on one class and another class ran it.
+
+Patching a name inside a stdlib or installed module (`heapq.heappush`,
+`os.path.exists`) reports any of your calls to the real function, including when
+you only meant to change what that library sees.
 
 ## What it cannot see
 
@@ -64,8 +68,9 @@ pytest picks it up by itself. It follows `mock.patch`, `patch.object`,
 - Functions wrapped by `functools.lru_cache` or `functools.cache`, and
   `functools.partial` objects, are not watched. A missed patch of one passes
   silently.
-- A function patched somewhere other than where it is defined (a re-export) is
-  only checked against calls from the module you patched.
+- A function your own package re-exports (`from shop.core import f` in
+  `shop/__init__.py`, patched as `shop.f`) is only checked against calls from
+  the module you patched.
 - `monkeypatch.setattr` on an inherited method is not watched.
 - It uses `sys.setprofile`. If another profiler is already installed it leaves
   it alone and says so in the summary.
