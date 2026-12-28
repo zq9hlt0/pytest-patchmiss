@@ -65,8 +65,11 @@ you only meant to change what that library sees.
   your code.
 - Functions defined inside other functions share one code object and are not
   watched. Neither are patched classes or C types.
-- Functions wrapped by `functools.lru_cache` or `functools.cache`, and
-  `functools.partial` objects, are not watched. A missed patch of one passes
+- A function cached with `functools.lru_cache` or `functools.cache` is caught
+  only when its body runs. A call answered from the cache is not seen, so a
+  cache filled by an earlier test can hide a miss. A cache built next to the
+  plain function (`fast = lru_cache()(slow)`) is not watched.
+- `functools.partial` objects are not watched. A missed patch of one passes
   silently.
 - A function your own package re-exports (`from shop.core import f` in
   `shop/__init__.py`, patched as `shop.f`) is only checked against calls from

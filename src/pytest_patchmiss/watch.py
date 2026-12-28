@@ -7,6 +7,7 @@ watches the patch window with a profile hook and reports a call only when
 project code really did run the original.
 """
 import fnmatch
+import functools
 import inspect
 import sys
 import sysconfig
@@ -16,6 +17,21 @@ import types
 _RESUMABLE = (inspect.CO_GENERATOR | inspect.CO_COROUTINE
               | inspect.CO_ASYNC_GENERATOR)
 _STDLIB = tuple({sysconfig.get_path(k) for k in ("stdlib", "platstdlib")})
+# What lru_cache and cache return: written in C, so it never shows up in the
+# profile hook itself. The function it wraps does, on every cache miss.
+_CACHED = type(functools.lru_cache()(lambda: None))
+_PYTHON = (types.FunctionType, _CACHED)
+
+
+def _innermost(function):
+    """The function under any stack of decorators and caches, and the code of
+    the Python wrappers passed on the way."""
+    wrappers = set()
+    while isinstance(getattr(function, "__wrapped__", None), _PYTHON):
+        if isinstance(function, types.FunctionType):
+            wrappers.add(function.__code__)
+        function = function.__wrapped__
+    return function, wrappers
 
 
 class Finding:
@@ -43,7 +59,7 @@ def _defines(owner, name, function):
         return (getattr(function, "__name__", None) == name
                 and getattr(function, "__module__", None) == owner.__module__
                 and function.__qualname__ == "%s.%s" % (owner.__qualname__, name))
-    if isinstance(function, types.FunctionType):
+    if isinstance(function, _PYTHON):
         return inspect.unwrap(function).__globals__ is owner.__dict__
     return getattr(function, "__module__", None) == owner.__name__
 
@@ -54,16 +70,13 @@ class _Watch:
         self.owner = owner
         self.defines = _defines(owner, name, original)
         self.original = original
-        self.builtin = not isinstance(original, types.FunctionType)
+        self.builtin = not isinstance(original, _PYTHON)
         self.wrappers = set()
         self.code = None
         if not self.builtin:
-            function = original
             # A decorator's wrapper code is shared by everything it decorates,
             # so watch the innermost function and look past the wrappers.
-            while isinstance(getattr(function, "__wrapped__", None), types.FunctionType):
-                self.wrappers.add(function.__code__)
-                function = function.__wrapped__
+            function, self.wrappers = _innermost(original)
             self.code = function.__code__
         replacement = getattr(replacement, "__func__", replacement)
         self.replacement = getattr(replacement, "__code__", None)
@@ -91,6 +104,19 @@ class _Watch:
         return first is self.owner or type(first) is self.owner
 
 
+def _also_uncached(owner, value, function):
+    """`fast = lru_cache()(slow)` leaves `slow` callable on purpose, and its
+    calls look the same as a missed patch of `fast`."""
+    while isinstance(value, types.FunctionType):
+        value = getattr(value, "__wrapped__", None)
+    if not isinstance(value, _CACHED):
+        return False
+    names = list(function.__globals__.values())
+    if isinstance(owner, type):
+        names += vars(owner).values()
+    return any(name is function for name in names)
+
+
 def watchable(owner, value):
     """Only plain functions reached through a module or class can be judged.
 
@@ -103,8 +129,11 @@ def watchable(owner, value):
     value = getattr(value, "__func__", value)
     if isinstance(value, types.BuiltinFunctionType):
         return value
-    if isinstance(value, types.FunctionType):
-        if "<locals>" not in inspect.unwrap(value).__qualname__:
+    if isinstance(value, _PYTHON):
+        function = _innermost(value)[0]
+        if (isinstance(function, types.FunctionType)
+                and "<locals>" not in inspect.unwrap(function).__qualname__
+                and not _also_uncached(owner, value, function)):
             return value
     return None
 
@@ -123,6 +152,19 @@ class Watcher:
         original = watchable(owner, original)
         if not self.enabled or original is None or replacement is original:
             return
+        if isinstance(original, _PYTHON):
+            # Swapping in `f.__wrapped__`, or a fresh cache around it, runs the
+            # same body on purpose.
+            # Only caches are peeled off the replacement: a fake made with
+            # functools.wraps also points back at the original, and is a fake.
+            swapped = getattr(replacement, "__func__", replacement)
+            while isinstance(swapped, _CACHED):
+                swapped = swapped.__wrapped__
+            link = original
+            while link is not None:
+                if swapped is link:
+                    return
+                link = getattr(link, "__wrapped__", None)
         prefix = getattr(owner, "__module__", None)
         qualname = (owner.__name__ if prefix is None
                     else "%s.%s" % (prefix, owner.__qualname__))

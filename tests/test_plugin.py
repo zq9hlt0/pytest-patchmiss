@@ -337,3 +337,132 @@ def test_right_target_stays_quiet_in_a_package_outside_the_rootdir(shop):
     result = shop.runpytest_subprocess(
         "-p", "no:cacheprovider", "--patchmiss=fail", "--rootdir", str(project), str(project))
     result.assert_outcomes(passed=1)
+
+
+CACHED = """
+import functools
+
+def logged(function):
+    @functools.wraps(function)
+    def wrapper(*args):
+        return function(*args)
+    return wrapper
+
+@functools.lru_cache(maxsize=None)
+def rate(code):
+    return 1.0
+
+@logged
+@functools.lru_cache()
+def outer(code):
+    return 2.0
+
+@functools.lru_cache()
+@logged
+def inner(code):
+    return 3.0
+
+def slow(code):
+    return 4.0
+
+fast = functools.lru_cache()(slow)
+
+@logged
+def plain(code):
+    return 5.0
+
+class Client:
+    @functools.lru_cache()
+    def get(self, key):
+        return key
+"""
+
+USE_CACHED = """
+from shop import cached
+from shop.cached import rate, outer, inner, Client
+
+def price(code="usd"):
+    return rate(code)
+
+def price_late_bound():
+    return cached.rate("usd")
+
+def both():
+    return outer("usd"), inner("usd")
+
+def uncached():
+    return cached.slow("usd")
+"""
+
+
+@pytest.fixture
+def cached_shop(shop):
+    (shop.path / "shop" / "cached.py").write_text(CACHED)
+    (shop.path / "shop" / "usecache.py").write_text(USE_CACHED)
+    return shop
+
+
+def run_cached(shop, body):
+    return run(shop, "from shop import cached, usecache\n" + body)
+
+
+@pytest.mark.parametrize("name, call", [
+    ("rate", "usecache.price()"),
+    ("outer", "usecache.both()"),
+    ("inner", "usecache.both()"),
+])
+def test_reports_a_cached_function_imported_by_name(cached_shop, name, call):
+    result = run_cached(cached_shop, "def test_a():\n"
+                        "    with mock.patch('shop.cached.%s'):\n        %s\n" % (name, call))
+    result.assert_outcomes(passed=1, warnings=1)
+    result.stdout.fnmatch_lines([
+        "*patch of 'shop.cached.%s' missed*usecache.py*patch 'shop.usecache.%s'*" % (name, name)])
+
+
+def test_reports_a_cached_method(cached_shop):
+    (cached_shop.path / "shop" / "usecache.py").write_text(
+        USE_CACHED + "\ndef saved(get):\n    return get(Client(), 1)\n")
+    result = run_cached(cached_shop, "def test_a():\n"
+                        "    real = cached.Client.get\n"
+                        "    with mock.patch.object(cached.Client, 'get'):\n"
+                        "        usecache.saved(real)\n")
+    result.assert_outcomes(passed=1, warnings=1)
+    result.stdout.fnmatch_lines(["*patch of 'shop.cached.Client.get' missed*in saved*"])
+
+
+@pytest.mark.parametrize("body", [
+    "def test_a():\n    with mock.patch('shop.usecache.rate'):\n        usecache.price()\n",
+    "def test_a():\n    with mock.patch('shop.cached.rate'):\n        usecache.price_late_bound()\n",
+    # dropping the cache for a test runs the same body on purpose
+    "def test_a(monkeypatch):\n    monkeypatch.setattr(cached, 'rate', cached.rate.__wrapped__)\n"
+    "    usecache.price_late_bound()\n",
+    "def test_a(monkeypatch):\n    import functools\n"
+    "    monkeypatch.setattr(cached, 'rate', functools.lru_cache()(cached.rate.__wrapped__))\n"
+    "    usecache.price_late_bound()\n",
+    "def test_a():\n    with mock.patch('shop.cached.rate', wraps=cached.rate):\n        usecache.price_late_bound()\n",
+    # the plain function is public too, and calling it is not a miss
+    "def test_a():\n    with mock.patch('shop.cached.fast'):\n        usecache.uncached()\n",
+    # answered from the cache: documented as not seen
+    "def test_a():\n    usecache.price()\n    with mock.patch('shop.cached.rate'):\n        usecache.price()\n",
+])
+def test_cached_functions_stay_quiet(cached_shop, body):
+    run_cached(cached_shop, body).assert_outcomes(passed=1)
+
+
+@pytest.mark.parametrize("name, call", [
+    ("slow", "usecache.uncached()"),
+    ("plain", "usecache.plain_price()"),
+    ("rate", "usecache.price()"),
+])
+@pytest.mark.parametrize("patch", ["monkeypatch.setattr(cached, '{0}', fake)",
+                                   "mock.patch.object(cached, '{0}', new=fake).start()"])
+def test_a_fake_made_with_wraps_is_still_a_fake(cached_shop, name, call, patch):
+    (cached_shop.path / "shop" / "usecache.py").write_text(
+        USE_CACHED + "\nfrom shop.cached import slow, plain\n"
+        "\ndef plain_price():\n    return plain('usd')\n"
+        "\ndef uncached():\n    return slow('usd')\n")
+    result = run_cached(cached_shop, "import functools\ndef test_a(monkeypatch):\n"
+                        "    fake = functools.wraps(cached.%s)(lambda code: 0)\n"
+                        "    %s\n    %s\n" % (name, patch.format(name), call))
+    result.assert_outcomes(passed=1, warnings=1)
+    result.stdout.fnmatch_lines(["*patch of 'shop.cached.%s' missed*" % name])
