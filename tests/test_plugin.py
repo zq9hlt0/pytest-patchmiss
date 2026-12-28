@@ -186,3 +186,19 @@ def test_generators_and_coroutines(shop):
         ["*'shop.gen.rows' missed*in new*"])
     run(shop, head + patch % ("fetch", "read.run()")).stdout.fnmatch_lines(
         ["*'shop.gen.fetch' missed*in go*"])
+
+
+def test_patch_multiple(shop):
+    result = run(shop, "def test_a():\n"
+                 "    with mock.patch.multiple('shop.mail', SENT=[], send=mock.DEFAULT):\n"
+                 "        orders.place_order()\n", "--patchmiss=fail")
+    result.assert_outcomes(failed=1)
+    result.stdout.fnmatch_lines([MISSED])
+
+
+def test_mocker_fixture(shop):
+    pytest.importorskip("pytest_mock")
+    result = run(shop, "def test_a(mocker):\n    mocker.patch('shop.mail.send')\n"
+                 "    orders.place_order()\n", "--patchmiss=fail")
+    result.assert_outcomes(failed=1)
+    result.stdout.fnmatch_lines([MISSED])
