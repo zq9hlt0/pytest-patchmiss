@@ -69,8 +69,15 @@ you only meant to change what that library sees.
   only when its body runs. A call answered from the cache is not seen, so a
   cache filled by an earlier test can hide a miss. A cache built next to the
   plain function (`fast = lru_cache()(slow)`) is not watched.
-- `functools.partial` objects are not watched. A missed patch of one passes
-  silently.
+- On CPython 3.12 and later, patches of a module's `functools.partial`
+  are watched by object identity using `sys.monitoring`. It sees direct
+  Python calls to that exact partial, including a call that raises. For
+  calls from another module, the wrapped callable needs to be defined in
+  the patched module; this avoids treating a patch to one imported copy as
+  a patch to all copies. Partials on classes, partial subclasses, indirect
+  calls from C, and Python versions without `sys.monitoring` are not watched.
+  If both monitoring slots it can use are occupied, it leaves them alone
+  and says so in the summary.
 - A function your own package re-exports (`from shop.core import f` in
   `shop/__init__.py`, patched as `shop.f`) is only checked against calls from
   the module you patched.

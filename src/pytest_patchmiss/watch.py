@@ -35,17 +35,19 @@ def _innermost(function):
 
 
 class Finding:
-    def __init__(self, target, filename, line, function, module, aliases):
+    def __init__(self, target, filename, line, function, module, aliases, partial=False):
         self.target = target
         self.filename = filename
         self.line = line
         self.function = function
         self.module = module
         self.aliases = aliases
+        self.partial = partial
 
     def __str__(self):
-        text = "patch of %r missed: the real function ran, called from %s:%d in %s" % (
-            self.target, self.filename, self.line, self.function)
+        action = "the original partial was called" if self.partial else "the real function ran"
+        text = "patch of %r missed: %s, called from %s:%d in %s" % (
+            self.target, action, self.filename, self.line, self.function)
         if self.aliases:
             names = ", ".join(repr("%s.%s" % (self.module, a)) for a in self.aliases)
             return text + ". %s holds its own reference, so patch %s as well or instead" % (
@@ -64,16 +66,26 @@ def _defines(owner, name, function):
     return getattr(function, "__module__", None) == owner.__name__
 
 
+def _partial_origin(value):
+    # The wrapper has no defining module of its own. Use the wrapped
+    # callable's module as a conservative anchor for cross-module reports.
+    while type(value) is functools.partial:
+        value = value.func
+    return value
+
+
 class _Watch:
     def __init__(self, target, owner, name, original, replacement):
         self.target = target
         self.owner = owner
-        self.defines = _defines(owner, name, original)
+        self.partial = type(original) is functools.partial
+        origin = _partial_origin(original) if self.partial else original
+        self.defines = _defines(owner, name, origin)
         self.original = original
-        self.builtin = not isinstance(original, _PYTHON)
+        self.builtin = not self.partial and not isinstance(original, _PYTHON)
         self.wrappers = set()
         self.code = None
-        if not self.builtin:
+        if not self.builtin and not self.partial:
             # A decorator's wrapper code is shared by everything it decorates,
             # so watch the innermost function and look past the wrappers.
             function, self.wrappers = _innermost(original)
@@ -127,6 +139,9 @@ def watchable(owner, value):
     if not isinstance(owner, (types.ModuleType, type)):
         return None
     value = getattr(value, "__func__", value)
+    if (type(value) is functools.partial and isinstance(owner, types.ModuleType)
+            and hasattr(sys, "monitoring")):
+        return value
     if isinstance(value, types.BuiltinFunctionType):
         return value
     if isinstance(value, _PYTHON):
@@ -143,6 +158,9 @@ class Watcher:
         self.root = str(root).rstrip("/\\")
         self.test_patterns = list(test_patterns) + ["conftest.py"]
         self.active = {}
+        self.partials = {}
+        self.partial_blocked = False
+        self._monitor_id = None
         self.findings = {}
         self.enabled = True
         self.blocked = False
@@ -168,14 +186,71 @@ class Watcher:
         prefix = getattr(owner, "__module__", None)
         qualname = (owner.__name__ if prefix is None
                     else "%s.%s" % (prefix, owner.__qualname__))
-        self.active[key] = _Watch("%s.%s" % (qualname, name), owner, name,
-                                  original, replacement)
-        self._install()
+        watch = _Watch("%s.%s" % (qualname, name), owner, name, original, replacement)
+        if watch.partial:
+            if self._install_partial_monitor():
+                self.partials[key] = watch
+        else:
+            self.active[key] = watch
+            self._install()
 
     def stop(self, key):
         self.active.pop(key, None)
+        self.partials.pop(key, None)
         if not self.active:
             self._uninstall()
+        if not self.partials:
+            self._uninstall_partial_monitor()
+
+    def close(self):
+        self.active.clear()
+        self.partials.clear()
+        self._uninstall()
+        self._uninstall_partial_monitor()
+
+    def _install_partial_monitor(self):
+        if self._monitor_id is not None:
+            return True
+        monitor = sys.monitoring
+        # The other slots have named purposes (debugger, coverage, profiler,
+        # optimizer). Never take an ID that another tool already uses.
+        for slot in (3, 4):
+            try:
+                monitor.use_tool_id(slot, "pytest-patchmiss")
+            except ValueError:
+                continue
+            self._monitor_id = slot
+            break
+        else:
+            self.partial_blocked = True
+            return False
+        events = monitor.events
+        monitor.register_callback(slot, events.C_RETURN, self._partial_call)
+        monitor.register_callback(slot, events.C_RAISE, self._partial_call)
+        monitor.set_events(slot, events.CALL | events.C_RETURN | events.C_RAISE)
+        return True
+
+    def _uninstall_partial_monitor(self):
+        slot = self._monitor_id
+        if slot is None:
+            return
+        self._monitor_id = None
+        monitor = sys.monitoring
+        monitor.set_events(slot, 0)
+        monitor.register_callback(slot, monitor.events.C_RETURN, None)
+        monitor.register_callback(slot, monitor.events.C_RAISE, None)
+        monitor.free_tool_id(slot)
+
+    def _partial_call(self, code, offset, called, arg0):
+        # A frame for the underlying function cannot tell us which partial
+        # was called. The C event supplies the exact callable, including when
+        # two partials wrap the same function and pre-bind the same arguments.
+        if type(called) is functools.partial:
+            caller = sys._getframe(1)
+            if caller.f_code is code:
+                for watch in tuple(self.partials.values()):
+                    if called is watch.original:
+                        self._record(watch, caller)
 
     def _install(self):
         if self._installed:
@@ -224,7 +299,7 @@ class Watcher:
                 return
         finding = Finding(watch.target, self._short(caller.f_code.co_filename),
                           caller.f_lineno, caller.f_code.co_name,
-                          scope.get("__name__", "?"), aliases)
+                          scope.get("__name__", "?"), aliases, watch.partial)
         self.findings[(finding.target, finding.filename, finding.line)] = finding
 
     def _is_product_code(self, frame, target):

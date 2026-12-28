@@ -74,6 +74,7 @@ class PatchMiss:
             self._restore.append((owner, name, old))
 
     def pytest_unconfigure(self):
+        self.watcher.close()
         for owner, name, old in reversed(self._restore):
             setattr(owner, name, old)
         self._restore = []
@@ -111,3 +112,7 @@ class PatchMiss:
             terminalreporter.write_line(
                 "patchmiss: some patches were not watched because another "
                 "profiler was active")
+        if self.watcher.partial_blocked:
+            terminalreporter.write_line(
+                "patchmiss: some partials were not watched because no "
+                "monitoring slot was available")

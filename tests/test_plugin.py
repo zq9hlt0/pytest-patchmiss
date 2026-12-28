@@ -1,3 +1,5 @@
+import sys
+
 import pytest
 
 pytest_plugins = ["pytester"]
@@ -466,3 +468,122 @@ def test_a_fake_made_with_wraps_is_still_a_fake(cached_shop, name, call, patch):
                         "    %s\n    %s\n" % (name, patch.format(name), call))
     result.assert_outcomes(passed=1, warnings=1)
     result.stdout.fnmatch_lines(["*patch of 'shop.cached.%s' missed*" % name])
+
+
+PARTIALS = """
+from functools import partial
+
+def quote(currency, number):
+    if number == -1:
+        raise ValueError('negative')
+    return currency, number
+
+usd = partial(quote, 'USD')
+other = partial(quote, 'USD')
+"""
+
+USE_PARTIALS = """
+from shop import partials
+from shop.partials import usd, other
+
+saved = usd
+
+def call():
+    return usd(1)
+
+def call_star():
+    return usd(*[1])
+
+def call_raising():
+    try:
+        usd(-1)
+    except ValueError:
+        pass
+
+def late():
+    return partials.usd(1)
+
+def different():
+    return other(1), partials.quote('USD', 1)
+"""
+
+
+@pytest.fixture
+def partial_shop(shop):
+    (shop.path / "shop" / "partials.py").write_text(PARTIALS)
+    (shop.path / "shop" / "usepartial.py").write_text(USE_PARTIALS)
+    return shop
+
+
+def run_partial(shop, body, *args):
+    return run(shop, "from shop import partials, usepartial\n" + body, *args)
+
+
+@pytest.mark.parametrize("call", ["call", "call_star", "call_raising"])
+def test_missed_partial_call(partial_shop, call):
+    result = run_partial(partial_shop, "def test_a():\n"
+                         "    with mock.patch('shop.partials.usd'):\n"
+                         "        usepartial.%s()\n" % call)
+    if not hasattr(sys, "monitoring"):
+        result.assert_outcomes(passed=1)
+    else:
+        result.assert_outcomes(passed=1, warnings=1)
+        result.stdout.fnmatch_lines([
+            "*patch of 'shop.partials.usd' missed: the original partial was called*usepartial.py*shop.usepartial.usd*"])
+
+
+@pytest.mark.parametrize("body", [
+    "    with mock.patch('shop.partials.usd'):\n        usepartial.different()\n",
+    "    with mock.patch('shop.partials.usd'):\n        usepartial.late()\n",
+    "    with mock.patch('shop.partials.usd', wraps=partials.usd):\n        usepartial.late()\n",
+    "    with mock.patch('shop.partials.usd'):\n        usepartial.saved(1)\n",
+    "    with mock.patch('shop.partials.usd'):\n        pass\n    usepartial.call()\n",
+    "    with mock.patch('shop.usepartial.usd'):\n        usepartial.late()\n",
+])
+def test_partial_watch_has_no_false_matches(partial_shop, body):
+    run_partial(partial_shop, "def test_a():\n" + body).assert_outcomes(passed=1)
+
+
+@pytest.mark.skipif(not hasattr(sys, "monitoring"), reason="needs sys.monitoring")
+def test_partial_and_profile_hooks_overlap_and_release(partial_shop):
+    result = run_partial(partial_shop, """
+import sys
+
+def test_a(monkeypatch):
+    monitor = sys.monitoring
+    monitor.use_tool_id(3, "other tool")
+    with monkeypatch.context() as patch:
+        patch.setattr(partials, "usd", lambda n: "fake")
+        assert monitor.get_tool(4) == "pytest-patchmiss"
+        with mock.patch('shop.mail.send'):
+            usepartial.call()
+            orders.place_order()
+    assert monitor.get_tool(4) is None
+    assert monitor.get_events(4) == 0
+    assert monitor.get_tool(3) == "other tool"
+    monitor.free_tool_id(3)
+""")
+    result.assert_outcomes(passed=1, warnings=1)
+    result.stdout.fnmatch_lines(["*patch of 'shop.partials.usd' missed*",
+                                 "*patch of 'shop.mail.send' missed*"])
+
+
+@pytest.mark.skipif(not hasattr(sys, "monitoring"), reason="needs sys.monitoring")
+def test_partial_watch_leaves_occupied_monitoring_slots_alone(partial_shop):
+    result = run_partial(partial_shop, """
+import sys
+
+def test_a():
+    monitor = sys.monitoring
+    for slot in (3, 4):
+        monitor.use_tool_id(slot, "other tool")
+    try:
+        with mock.patch('shop.partials.usd'):
+            usepartial.call()
+        assert all(monitor.get_tool(slot) == "other tool" for slot in (3, 4))
+    finally:
+        for slot in (3, 4):
+            monitor.free_tool_id(slot)
+""")
+    result.assert_outcomes(passed=1)
+    result.stdout.fnmatch_lines(["*partials were not watched because no monitoring slot*"])
