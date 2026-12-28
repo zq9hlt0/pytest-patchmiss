@@ -74,7 +74,11 @@ you only meant to change what that library sees.
   Python calls to that exact partial, including a call that raises. For
   calls from another module, the wrapped callable needs to be defined in
   the patched module; this avoids treating a patch to one imported copy as
-  a patch to all copies. Partials on classes, partial subclasses, indirect
+  a patch to all copies. For example, if `shop.formatting` defines
+  `dumps = partial(json.dumps, indent=2)` and `shop.orders` imports `dumps`
+  by name, patching `shop.formatting.dumps` will not report calls through
+  `shop.orders.dumps`, because `json.dumps` is defined outside `shop.formatting`.
+  Partials on classes, partial subclasses, indirect
   calls from C, and Python versions without `sys.monitoring` are not watched.
   If both monitoring slots it can use are occupied, it leaves them alone
   and says so in the summary.
