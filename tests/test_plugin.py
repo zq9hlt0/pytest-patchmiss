@@ -806,3 +806,20 @@ def test_a_partial_replacement_does_not_hide_a_kept_reference(shop, fake):
                  "        orders.place_order()\n" % fake)
     result.assert_outcomes(passed=1, warnings=1)
     result.stdout.fnmatch_lines([MISSED + "patch 'shop.orders.send'*"])
+
+
+def test_a_partial_of_a_classmethod_as_replacement_stays_quiet(shop):
+    # Such a partial wraps the bound method, not the function on the class.
+    (shop.path / "shop" / "maker.py").write_text(
+        "class Maker:\n    @classmethod\n    def make(cls, size=1):\n        return size\n\n"
+        "def build():\n    return Maker.make()\n")
+    result = run(shop, "import functools\nfrom shop import maker\n"
+                 "def test_a():\n"
+                 "    fake = functools.partial(maker.Maker.make, size=2)\n"
+                 "    with mock.patch.object(maker.Maker, 'make', fake):\n"
+                 "        assert maker.build() == 2\n"
+                 "def test_b(monkeypatch):\n"
+                 "    fake = functools.partial(maker.Maker.make, size=3)\n"
+                 "    monkeypatch.setattr(maker.Maker, 'make', fake)\n"
+                 "    assert maker.build() == 3\n")
+    result.assert_outcomes(passed=2, warnings=0)

@@ -47,9 +47,10 @@ pytest picks it up by itself. It follows `mock.patch`, `patch.object`,
 - The mock or replacement delegates to the original (`wraps=`, `side_effect=`,
   or a fake that calls it).
 - The replacement is a `functools.partial` of the original, and the calling
-  module holds no name for the original. A real function that was kept some
-  other way (a default argument, an object attribute) is not told apart from a
-  call through the partial.
+  module holds no name of its own for the original. This also hides real misses
+  where the original was kept some other way: a default argument, an object
+  attribute, a dict or list in the module, or another module's copy called as
+  `other.send()`.
 - One object was patched (`patch.object(client, "get")`) and another instance
   ran the real method.
 - A generator or coroutine created before the patch is resumed during it.

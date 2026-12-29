@@ -114,8 +114,11 @@ class _Watch:
         self.replacement = getattr(replacement, "__code__", None)
         # `partial(original, stream=buffer)` as the stand-in runs the original
         # with no frame of its own to show for it.
-        self.passes_through = (type(replacement) is functools.partial
-                               and _partial_origin(replacement) is original)
+        self.passes_through = False
+        if type(replacement) is functools.partial:
+            # A partial of a classmethod wraps the bound method.
+            origin = _partial_origin(replacement)
+            self.passes_through = getattr(origin, "__func__", origin) is original
 
     def matches(self, frame, event, arg):
         if event == "c_call":
