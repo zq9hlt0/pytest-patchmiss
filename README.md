@@ -90,6 +90,10 @@ you only meant to change what that library sees.
   watched.
   If both monitoring slots it can use are occupied, it leaves them alone
   and says so in the summary.
+- If the patched module also keeps the function under a second name (patch
+  `u.send` while `u` holds `saved = send`), a call from `u` to the original by
+  any route, such as `mail.send()`, is reported. The suggestion to patch
+  `u.saved` may then name a reference that call did not use.
 - A function your own package re-exports (`from shop.core import f` in
   `shop/__init__.py`, patched as `shop.f`) is only checked against calls from
   the module you patched.
