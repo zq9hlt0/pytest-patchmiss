@@ -95,8 +95,9 @@ you only meant to change what that library sees.
   reported. A call that reads `.send` from another module (`mail.send()`) and
   does not read `saved` is left alone. That is judged from the whole calling
   function, so one that reads `saved` and also calls `mail.send()` is still
-  reported, and one that gets `saved` as a default argument and also reads some
-  `.send` attribute is missed.
+  reported, and one that gets
+  it without reading `saved` (default argument, dict, closure) and also reads
+  some `.send` attribute is missed.
 - When a report cannot see the calling code read the second name, it says so
   instead of telling you to patch that name.
 - A function your own package re-exports (`from shop.core import f` in
