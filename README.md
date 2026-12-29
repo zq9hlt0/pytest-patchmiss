@@ -91,9 +91,14 @@ you only meant to change what that library sees.
   If both monitoring slots it can use are occupied, it leaves them alone
   and says so in the summary.
 - If the patched module also keeps the function under a second name (patch
-  `u.send` while `u` holds `saved = send`), a call from `u` to the original by
-  any route, such as `mail.send()`, is reported. The suggestion to patch
-  `u.saved` may then name a reference that call did not use.
+  `u.send` while `u` holds `saved = send`), calls through `saved` are
+  reported. A call that reads `.send` from another module (`mail.send()`) and
+  does not read `saved` is left alone. That is judged from the whole calling
+  function, so one that reads `saved` and also calls `mail.send()` is still
+  reported, and one that gets `saved` as a default argument and also reads some
+  `.send` attribute is missed.
+- When a report cannot see the calling code read the second name, it says so
+  instead of telling you to patch that name.
 - A function your own package re-exports (`from shop.core import f` in
   `shop/__init__.py`, patched as `shop.f`) is only checked against calls from
   the module you patched.

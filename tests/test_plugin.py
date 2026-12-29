@@ -240,6 +240,65 @@ def test_a_second_name_in_the_patched_module_is_still_a_miss(shop):
     result.stdout.fnmatch_lines(["*'shop.two.send' missed*in go*patch 'shop.two.notify'*"])
 
 
+SECOND = """
+from shop import mail
+from shop.mail import send
+saved = send
+
+def by_module():
+    return mail.send('a')
+
+def by_local_module():
+    from shop import mail as post
+    return post.send('a')
+
+def by_second_name():
+    return saved('a')
+
+def by_both():
+    mail.send('a')
+    return saved('a')
+
+def by_default(fn=saved):
+    return fn('a')
+"""
+
+
+@pytest.mark.parametrize("call", ["by_module", "by_local_module"])
+def test_a_second_name_that_was_not_used_is_left_alone(shop, call):
+    (shop.path / "shop" / "two.py").write_text(SECOND)
+    result = run(shop, "from shop import two\ndef test_a():\n"
+                 "    with mock.patch('shop.two.send'):\n        two.%s()\n" % call,
+                 "--patchmiss=fail")
+    result.assert_outcomes(passed=1, warnings=0)
+
+
+@pytest.mark.parametrize("call", ["by_second_name", "by_both"])
+def test_a_call_that_reads_the_second_name_is_told_to_patch_it(shop, call):
+    (shop.path / "shop" / "two.py").write_text(SECOND)
+    result = run(shop, "from shop import two\ndef test_a():\n"
+                 "    with mock.patch('shop.two.send'):\n        two.%s()\n" % call)
+    result.assert_outcomes(passed=1, warnings=1)
+    result.stdout.fnmatch_lines(["*in %s*patch 'shop.two.saved' as well*" % call])
+
+
+@pytest.mark.parametrize("target, call", [
+    # held in a default argument: no name is read at call time
+    ("shop.two.send", "by_default"),
+    # the defining module is patched, the caller got the function elsewhere
+    ("shop.mail.send", "by_helper"),
+])
+def test_the_advice_is_softened_when_the_name_was_not_read(shop, target, call):
+    (shop.path / "shop" / "helper.py").write_text("from shop.mail import send\n")
+    (shop.path / "shop" / "two.py").write_text(
+        SECOND + "\nfrom shop import helper\ndef by_helper():\n    return helper.send('a')\n")
+    result = run(shop, "from shop import two\ndef test_a():\n"
+                 "    with mock.patch(%r):\n        two.%s()\n" % (target, call))
+    result.assert_outcomes(passed=1, warnings=1)
+    result.stdout.fnmatch_lines(["*in %s*does not read that name*" % call])
+    result.stdout.no_fnmatch_line("*as well or instead*")
+
+
 MODELS = """
 class Base:
     def save(self):

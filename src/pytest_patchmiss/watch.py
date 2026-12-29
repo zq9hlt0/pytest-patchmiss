@@ -6,6 +6,7 @@ keeps calling the real function. Rather than guess from the source, this
 watches the patch window with a profile hook and reports a call only when
 project code really did run the original.
 """
+import dis
 import fnmatch
 import functools
 import inspect
@@ -34,8 +35,21 @@ def _innermost(function):
     return function, wrappers
 
 
+@functools.lru_cache(maxsize=256)
+def _reads(code):
+    """The global names and the attribute names that `code` reads."""
+    names, attributes = set(), set()
+    for op in dis.get_instructions(code):
+        if op.opname in ("LOAD_GLOBAL", "LOAD_NAME"):
+            names.add(op.argval)
+        elif op.opname in ("LOAD_ATTR", "LOAD_METHOD"):
+            attributes.add(op.argval)
+    return names, attributes
+
+
 class Finding:
-    def __init__(self, target, filename, line, function, module, aliases, partial=False):
+    def __init__(self, target, filename, line, function, module, aliases,
+                 partial=False, read=True):
         self.target = target
         self.filename = filename
         self.line = line
@@ -43,6 +57,7 @@ class Finding:
         self.module = module
         self.aliases = aliases
         self.partial = partial
+        self.read = read  # did the caller's code read one of the aliases?
 
     def __str__(self):
         action = "the original partial was called" if self.partial else "the real function ran"
@@ -50,6 +65,10 @@ class Finding:
             self.target, action, self.filename, self.line, self.function)
         if self.aliases:
             names = ", ".join(repr("%s.%s" % (self.module, a)) for a in self.aliases)
+            if not self.read:
+                return text + (". %s also holds it as %s, but the calling code does not "
+                               "read that name, so check how it got the function"
+                               % (self.module, names))
             return text + ". %s holds its own reference, so patch %s as well or instead" % (
                 self.module, names)
         return text + ". The caller kept a reference taken before the patch"
@@ -78,6 +97,7 @@ class _Watch:
     def __init__(self, target, owner, name, original, replacement):
         self.target = target
         self.owner = owner
+        self.names = {name, getattr(original, "__name__", None)}
         self.partial = type(original) is functools.partial
         origin = _partial_origin(original) if self.partial else original
         self.defines = _defines(owner, name, origin)
@@ -319,6 +339,8 @@ class Watcher:
             frame = frame.f_back
         scope = caller.f_globals
         aliases = sorted(n for n, v in list(scope.items()) if v is watch.original)
+        names, attributes = _reads(caller.f_code)
+        read = [a for a in aliases if a in names]
         if (not watch.defines and isinstance(watch.owner, types.ModuleType)
                 and self._is_project_module(watch.owner, scope)):
             # The test patched one of your modules' copy of an imported
@@ -326,9 +348,14 @@ class Watcher:
             # stdlib and installed packages re-export, so those still count.
             if scope is not watch.owner.__dict__ or not aliases:
                 return
+            # `saved = send` is a second name, but `mail.send()` in the same
+            # module goes to the defining module, which was not patched.
+            if not read and attributes & watch.names:
+                return
         finding = Finding(watch.target, self._short(caller.f_code.co_filename),
                           caller.f_lineno, caller.f_code.co_name,
-                          scope.get("__name__", "?"), aliases, watch.partial)
+                          scope.get("__name__", "?"), read or aliases,
+                          watch.partial, bool(read))
         self.findings[(finding.target, finding.filename, finding.line)] = finding
 
     def _is_product_code(self, frame, target):
