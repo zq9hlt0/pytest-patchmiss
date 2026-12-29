@@ -112,6 +112,10 @@ class _Watch:
             self.code = function.__code__
         replacement = getattr(replacement, "__func__", replacement)
         self.replacement = getattr(replacement, "__code__", None)
+        # `partial(original, stream=buffer)` as the stand-in runs the original
+        # with no frame of its own to show for it.
+        self.passes_through = (type(replacement) is functools.partial
+                               and _partial_origin(replacement) is original)
 
     def matches(self, frame, event, arg):
         if event == "c_call":
@@ -341,6 +345,8 @@ class Watcher:
         aliases = sorted(n for n, v in list(scope.items()) if v is watch.original)
         names, attributes = _reads(caller.f_code)
         read = [a for a in aliases if a in names]
+        if watch.passes_through and not aliases:
+            return  # most likely the call went through the partial
         if (not watch.defines and isinstance(watch.owner, types.ModuleType)
                 and self._is_project_module(watch.owner, scope)):
             # The test patched one of your modules' copy of an imported

@@ -778,3 +778,31 @@ def test_missed_class_attribute(shop, how, name):
 ])
 def test_class_attribute_stays_quiet(shop, how, name, call):
     run_attrs(shop, how, name, call).assert_outcomes(passed=1, warnings=0)
+
+
+def test_a_partial_of_the_original_as_replacement_stays_quiet(shop):
+    # The stand-in runs the real function with no frame of its own.
+    (shop.path / "shop" / "out.py").write_text(
+        "def write(text, stream=None):\n    return stream\n\n"
+        "def line():\n    return write('x')\n")
+    result = run(shop, "import functools\nfrom shop import out\n"
+                 "def test_a():\n"
+                 "    fake = functools.partial(out.write, stream=1)\n"
+                 "    with mock.patch.object(out, 'write', fake):\n"
+                 "        assert out.line() == 1\n"
+                 "def test_b(monkeypatch):\n"
+                 "    monkeypatch.setattr(out, 'write', functools.partial(out.write, stream=2))\n"
+                 "    assert out.line() == 2\n")
+    result.assert_outcomes(passed=2, warnings=0)
+
+
+@pytest.mark.parametrize("fake", [
+    "functools.partial(mail.send)",  # the importer's own copy bypasses it
+    "functools.partial(print)",
+])
+def test_a_partial_replacement_does_not_hide_a_kept_reference(shop, fake):
+    result = run(shop, "import functools\ndef test_a():\n"
+                 "    with mock.patch.object(mail, 'send', %s):\n"
+                 "        orders.place_order()\n" % fake)
+    result.assert_outcomes(passed=1, warnings=1)
+    result.stdout.fnmatch_lines([MISSED + "patch 'shop.orders.send'*"])
