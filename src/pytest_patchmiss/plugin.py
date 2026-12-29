@@ -2,9 +2,14 @@
 from unittest import mock
 
 import pytest
+from _pytest import monkeypatch as _monkeypatch
 from _pytest.monkeypatch import MonkeyPatch
 
 from .watch import Watcher
+
+# What monkeypatch saves when there was no value: NOTSET from pytest 9.1,
+# notset before that.
+_UNSET = getattr(_monkeypatch, "NOTSET", getattr(_monkeypatch, "notset", None))
 
 
 class PatchMissWarning(pytest.PytestWarning):
@@ -57,6 +62,11 @@ class PatchMiss:
             before = len(monkeypatch._setattr)
             setattr_(monkeypatch, *args, **kwargs)
             for owner, name, original in monkeypatch._setattr[before:]:
+                # An inherited attribute is not in the class's own dict, so
+                # pytest saved nothing. Take the one the patch hides.
+                if original is _UNSET and isinstance(owner, type):
+                    original = next((vars(base)[name] for base in owner.__mro__[1:]
+                                     if name in vars(base)), None)
                 watcher.start((id(monkeypatch), id(owner), name), owner, name,
                               original, getattr(owner, name, None))
 

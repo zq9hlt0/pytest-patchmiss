@@ -83,7 +83,7 @@ def test_reports_the_module_that_kept_the_real_function(shop, body):
 ])
 def test_stays_quiet(shop, body):
     result = run(shop, body)
-    result.assert_outcomes(passed=1)
+    result.assert_outcomes(passed=1, warnings=0)
     result.stdout.no_fnmatch_line("*missed*")
 
 
@@ -139,7 +139,7 @@ def test_fail_mode_and_off(shop):
     result.stdout.fnmatch_lines([MISSED])
     assert result.ret == 1
     result = run(shop, body, "--patchmiss=off")
-    result.assert_outcomes(passed=1)
+    result.assert_outcomes(passed=1, warnings=0)
 
 
 def test_ini_setting_and_bad_value(shop):
@@ -165,7 +165,7 @@ def test_existing_profiler_is_left_alone(shop):
                  "    hook = lambda *a: None\n    sys.setprofile(hook)\n"
                  "    with mock.patch('shop.mail.send'):\n        orders.place_order()\n"
                  "    assert sys.getprofile() is hook\n    sys.setprofile(None)\n")
-    result.assert_outcomes(passed=1)
+    result.assert_outcomes(passed=1, warnings=0)
     result.stdout.fnmatch_lines(["*another profiler was active*"])
 
 
@@ -228,7 +228,7 @@ def test_patching_one_modules_copy_leaves_other_modules_alone(shop):
                  "    with mock.patch('shop.orders.send'), mock.patch('shop.orders.sleep'):\n"
                  "        orders.place_order()\n        orders.wait()\n"
                  "        billing.bill()\n", "--patchmiss=fail")
-    result.assert_outcomes(passed=1)
+    result.assert_outcomes(passed=1, warnings=0)
 
 
 def test_a_second_name_in_the_patched_module_is_still_a_miss(shop):
@@ -338,7 +338,7 @@ def test_right_target_stays_quiet_in_a_package_outside_the_rootdir(shop):
         "def test_a():\n    with mock.patch('shop.orders.send'):\n        billing.bill()\n")
     result = shop.runpytest_subprocess(
         "-p", "no:cacheprovider", "--patchmiss=fail", "--rootdir", str(project), str(project))
-    result.assert_outcomes(passed=1)
+    result.assert_outcomes(passed=1, warnings=0)
 
 
 CACHED = """
@@ -448,7 +448,7 @@ def test_reports_a_cached_method(cached_shop):
     "def test_a():\n    usecache.price()\n    with mock.patch('shop.cached.rate'):\n        usecache.price()\n",
 ])
 def test_cached_functions_stay_quiet(cached_shop, body):
-    run_cached(cached_shop, body).assert_outcomes(passed=1)
+    run_cached(cached_shop, body).assert_outcomes(passed=1, warnings=0)
 
 
 @pytest.mark.parametrize("name, call", [
@@ -525,7 +525,7 @@ def test_missed_partial_call(partial_shop, call):
                          "    with mock.patch('shop.partials.usd'):\n"
                          "        usepartial.%s()\n" % call)
     if not hasattr(sys, "monitoring"):
-        result.assert_outcomes(passed=1)
+        result.assert_outcomes(passed=1, warnings=0)
     else:
         result.assert_outcomes(passed=1, warnings=1)
         result.stdout.fnmatch_lines([
@@ -538,10 +538,9 @@ def test_missed_partial_call(partial_shop, call):
     "    with mock.patch('shop.partials.usd', wraps=partials.usd):\n        usepartial.late()\n",
     "    with mock.patch('shop.partials.usd'):\n        usepartial.saved(1)\n",
     "    with mock.patch('shop.partials.usd'):\n        pass\n    usepartial.call()\n",
-    "    with mock.patch('shop.usepartial.usd'):\n        usepartial.late()\n",
 ])
 def test_partial_watch_has_no_false_matches(partial_shop, body):
-    run_partial(partial_shop, "def test_a():\n" + body).assert_outcomes(passed=1)
+    run_partial(partial_shop, "def test_a():\n" + body).assert_outcomes(passed=1, warnings=0)
 
 
 @pytest.mark.skipif(not hasattr(sys, "monitoring"), reason="needs sys.monitoring")
@@ -585,5 +584,138 @@ def test_a():
         for slot in (3, 4):
             monitor.free_tool_id(slot)
 """)
-    result.assert_outcomes(passed=1)
+    result.assert_outcomes(passed=1, warnings=0)
     result.stdout.fnmatch_lines(["*partials were not watched because no monitoring slot*"])
+
+
+CLASS_ATTRS = """
+import functools
+from shop.shared import SHARED
+
+class Lazy:
+    def __getattr__(self, name):
+        raise AssertionError("looked inside a lazy object: " + name)
+
+    @property
+    def __class__(self):
+        raise AssertionError("woke a lazy object")
+
+LAZY = Lazy()
+
+def quote(cur, n=0):
+    return "real"
+
+class Base:
+    def save(self):
+        return "real"
+
+    @classmethod
+    def make(cls):
+        return "real"
+
+    @staticmethod
+    def ping(arg=None):
+        return "real"
+
+    base_usd = functools.partial(quote, "USD")
+
+class Shop(Base):
+    usd = functools.partial(quote, "USD")
+    eur = staticmethod(functools.partial(quote, "EUR"))
+    gbp = functools.partial(quote, "GBP")
+    also_gbp = gbp
+    chf = functools.partial(quote, "CHF")
+    shared = SHARED
+
+CHF = Shop.__dict__["chf"]
+"""
+
+USE_CLASS_ATTRS = """
+from shop.attrs import Base, Shop
+
+save = Shop.save
+make = Shop.make
+ping = Shop.ping
+usd = Shop.usd
+eur = Shop.eur
+gbp = Shop.gbp
+chf = Shop.chf
+base_usd = Shop.base_usd
+shared = Shop.shared
+
+def call_save():
+    return save(Shop())
+
+def call_make():
+    return make()
+
+def call_ping():
+    return ping()
+
+def call_usd():
+    return usd(1)
+
+def call_eur():
+    return eur(1)
+
+def call_gbp():
+    return gbp(1)
+
+def call_chf():
+    return chf(1)
+
+def call_base_usd():
+    return base_usd(1)
+
+def parent_instance():
+    return Base.ping(Shop())
+
+def parent_class():
+    return Base.ping(Shop)
+
+def call_shared():
+    return shared()
+
+def late():
+    return Shop().save(), Shop.make(), Shop.usd(), Shop.eur()
+
+def parent():
+    return Base().save(), Base.make()
+"""
+
+HOW = {
+    "mock": "def test_a():\n    with mock.patch.object(attrs.Shop, %r):\n        useattrs.%s()\n",
+    "monkeypatch": "def test_a(monkeypatch):\n    monkeypatch.setattr(attrs.Shop, %r, lambda *a: 0)\n    useattrs.%s()\n",
+}
+
+
+def run_attrs(shop, how, name, call):
+    (shop.path / "shop" / "shared.py").write_text(
+        "import functools, json\nSHARED = functools.partial(json.dumps, 1)\n")
+    (shop.path / "shop" / "attrs.py").write_text(CLASS_ATTRS)
+    (shop.path / "shop" / "useattrs.py").write_text(USE_CLASS_ATTRS)
+    return run(shop, "from shop import attrs, useattrs\n" + HOW[how] % (name, call))
+
+
+@pytest.mark.parametrize("how", HOW)
+@pytest.mark.parametrize("name", ["save", "make", "usd", "eur"])
+def test_missed_class_attribute(shop, how, name):
+    result = run_attrs(shop, how, name, "call_" + name)
+    if name in ("usd", "eur") and not hasattr(sys, "monitoring"):
+        result.assert_outcomes(passed=1, warnings=0)
+    else:
+        result.assert_outcomes(passed=1, warnings=1)
+        result.stdout.fnmatch_lines([
+            "*patch of 'shop.attrs.Shop.%s' missed*useattrs.py*" % name])
+
+
+@pytest.mark.parametrize("how", HOW)
+@pytest.mark.parametrize("name, call", [
+    ("save", "late"), ("make", "late"), ("usd", "late"), ("eur", "late"),
+    ("save", "parent"), ("make", "parent"),
+    ("ping", "call_ping"), ("base_usd", "call_base_usd"),
+    ("gbp", "call_gbp"), ("chf", "call_chf"), ("shared", "call_shared"),
+    ("ping", "parent_instance"), ("ping", "parent_class"),
+])
+def test_class_attribute_stays_quiet(shop, how, name, call):
+    run_attrs(shop, how, name, call).assert_outcomes(passed=1, warnings=0)

@@ -129,7 +129,28 @@ def _also_uncached(owner, value, function):
     return any(name is function for name in names)
 
 
-def watchable(owner, value):
+def _class_owns_partial(owner, name, value):
+    """Is `owner.name` the home of this partial, so other calls to it are misses?
+
+    As for a module's partial, the wrapped callable has to be defined alongside:
+    one imported from elsewhere is rightly called there. So is one the class
+    inherits, or keeps under another name in the class or its module.
+    """
+    home = getattr(_partial_origin(value), "__module__", None)
+    if home != owner.__module__:
+        return False
+    module = sys.modules.get(owner.__module__)
+    others = list(vars(module).values()) if module else []
+    for cls in owner.__mro__:
+        others += (v for k, v in vars(cls).items() if cls is not owner or k != name)
+    # type(), not isinstance or getattr: a lazy proxy among the module's
+    # globals must not be woken up by looking at it.
+    return not any(
+        (v.__func__ if type(v) in (staticmethod, classmethod) else v) is value
+        for v in others)
+
+
+def watchable(owner, name, value):
     """Only plain functions reached through a module or class can be judged.
 
     Patching one object leaves every other instance calling the real method, on
@@ -139,9 +160,17 @@ def watchable(owner, value):
     if not isinstance(owner, (types.ModuleType, type)):
         return None
     value = getattr(value, "__func__", value)
-    if (type(value) is functools.partial and isinstance(owner, types.ModuleType)
-            and hasattr(sys, "monitoring")):
-        return value
+    # An inherited static method has no receiver to judge by. A parent call
+    # that merely passes this class or an instance first must not count.
+    if (isinstance(owner, type) and not _defines(owner, name, value)
+            and any(issubclass(type(attr), staticmethod) and attr.__func__ is value
+                    for attr in (vars(base).get(name) for base in owner.__mro__[1:]))):
+        return None
+    if type(value) is functools.partial and hasattr(sys, "monitoring"):
+        if (isinstance(owner, types.ModuleType)
+                or _class_owns_partial(owner, name, value)):
+            return value
+        return None
     if isinstance(value, types.BuiltinFunctionType):
         return value
     if isinstance(value, _PYTHON):
@@ -167,7 +196,7 @@ class Watcher:
         self._installed = False
 
     def start(self, key, owner, name, original, replacement):
-        original = watchable(owner, original)
+        original = watchable(owner, name, original)
         if not self.enabled or original is None or replacement is original:
             return
         if isinstance(original, _PYTHON):

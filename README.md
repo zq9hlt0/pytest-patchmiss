@@ -69,8 +69,8 @@ you only meant to change what that library sees.
   only when its body runs. A call answered from the cache is not seen, so a
   cache filled by an earlier test can hide a miss. A cache built next to the
   plain function (`fast = lru_cache()(slow)`) is not watched.
-- On CPython 3.12 and later, patches of a module's `functools.partial`
-  are watched by object identity using `sys.monitoring`. It sees direct
+- On CPython 3.12 and later, patches of a `functools.partial` held by a
+  module or a class are watched by object identity using `sys.monitoring`. It sees direct
   Python calls to that exact partial, including a call that raises. For
   calls from another module, the wrapped callable needs to be defined in
   the patched module; this avoids treating a patch to one imported copy as
@@ -78,14 +78,23 @@ you only meant to change what that library sees.
   `dumps = partial(json.dumps, indent=2)` and `shop.orders` imports `dumps`
   by name, patching `shop.formatting.dumps` will not report calls through
   `shop.orders.dumps`, because `json.dumps` is defined outside `shop.formatting`.
-  Partials on classes, partial subclasses, indirect
-  calls from C, and Python versions without `sys.monitoring` are not watched.
+  A partial on a class is watched only when its wrapped callable is defined in
+  the class's module and the class attribute is its one home: a partial that
+  is inherited, or also bound to another name in the class or its module, is
+  left alone. So `dumps = partial(json.dumps, indent=2)` in a class body is
+  not watched. One case slips through: if a class attribute is set from
+  another module's partial (`other = helpers.SHARED`) and the wrapped
+  function is defined in the class's module, direct `helpers.SHARED()` calls
+  are reported as misses. Partial subclasses, `partialmethod`,
+  indirect calls from C, and Python versions without `sys.monitoring` are not
+  watched.
   If both monitoring slots it can use are occupied, it leaves them alone
   and says so in the summary.
 - A function your own package re-exports (`from shop.core import f` in
   `shop/__init__.py`, patched as `shop.f`) is only checked against calls from
   the module you patched.
-- `monkeypatch.setattr` on an inherited method is not watched.
+- Patching an inherited static method is not reported: its calls look the
+  same as calls made through the parent class.
 - It uses `sys.setprofile`. If another profiler is already installed it leaves
   it alone and says so in the summary.
 
