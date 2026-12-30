@@ -45,7 +45,8 @@ pytest picks it up by itself. It follows `mock.patch`, `patch.object`,
 
 - The call comes from a test file, `conftest.py`, or a `tests` or `test` folder.
 - The mock or replacement delegates to the original (`wraps=`, `side_effect=`,
-  or a fake that calls it).
+  or a fake that calls it), including a generator or coroutine that it returns
+  and your code runs later.
 - A later patch has put the real function back under the patched name. Calls
   count again once that later patch ends.
 - The replacement is a `functools.partial` of the original, and the calling

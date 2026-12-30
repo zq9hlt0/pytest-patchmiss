@@ -14,6 +14,8 @@ import sys
 import sysconfig
 import threading
 import types
+import weakref
+from unittest import mock
 
 _RESUMABLE = (inspect.CO_GENERATOR | inspect.CO_COROUTINE
               | inspect.CO_ASYNC_GENERATOR)
@@ -22,6 +24,12 @@ _STDLIB = tuple({sysconfig.get_path(k) for k in ("stdlib", "platstdlib")})
 # profile hook itself. The function it wraps does, on every cache miss.
 _CACHED = type(functools.lru_cache()(lambda: None))
 _PYTHON = (types.FunctionType, _CACHED)
+# Where a mock hands back what its `wraps` or `side_effect` returned.
+_MOCK_CALL = mock.MagicMock._execute_mock_call.__code__
+# Each kind of resumable object, with where it keeps its code and its frame.
+_SUSPENDED = {types.GeneratorType: ("gi_code", "gi_frame"),
+              types.CoroutineType: ("cr_code", "cr_frame"),
+              types.AsyncGeneratorType: ("ag_code", "ag_frame")}
 
 
 def _innermost(function):
@@ -113,6 +121,10 @@ class _Watch:
             self.code = function.__code__
         replacement = getattr(replacement, "__func__", replacement)
         self.replacement = getattr(replacement, "__code__", None)
+        # Generators and coroutines the replacement handed out. Calling one
+        # runs nothing, so their first frame appears later, under the consumer.
+        self.resumable = bool(self.code and self.code.co_flags & _RESUMABLE)
+        self.delegated = weakref.WeakSet()
         # `partial(original, stream=buffer)` as the stand-in runs the original
         # with no frame of its own to show for it.
         self.passes_through = False
@@ -134,8 +146,20 @@ class _Watch:
                 return False
         # A generator or coroutine reports "call" again on every resume. One
         # created before the patch is not a missed call.
-        return (not self.code.co_flags & _RESUMABLE
-                or frame.f_lineno == self.code.co_firstlineno)
+        return (not self.resumable
+                or (frame.f_lineno == self.code.co_firstlineno
+                    and not self._handed_out(frame)))
+
+    def returned(self, frame, value):
+        """Remember a generator or coroutine that came out of the replacement."""
+        kind = _SUSPENDED.get(type(value))
+        if (kind and getattr(value, kind[0]) is self.code
+                and (frame.f_code is self.replacement or frame.f_code is _MOCK_CALL)):
+            self.delegated.add(value)
+
+    def _handed_out(self, frame):
+        return any(getattr(value, _SUSPENDED[type(value)][1]) is frame
+                   for value in list(self.delegated))
 
     def _receiver_is_owner(self, frame):
         if not self.code.co_argcount:
@@ -329,7 +353,15 @@ class Watcher:
             sys.setprofile(None)
 
     def _profile(self, frame, event, arg):
-        if event not in ("call", "c_call") or not self._installed:
+        if not self._installed:
+            return
+        if event == "return":
+            if type(arg) in _SUSPENDED:
+                for watch in list(self.active.values()):
+                    if watch.resumable:
+                        watch.returned(frame, arg)
+            return
+        if event not in ("call", "c_call"):
             return
         for watch in list(self.active.values()):
             if watch.matches(frame, event, arg):

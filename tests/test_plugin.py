@@ -212,6 +212,58 @@ def test_generators_and_coroutines(shop):
         ["*'shop.gen.fetch' missed*in go*"])
 
 
+LAZY = """
+from shop import gen
+
+def rows():
+    return list(gen.rows())
+
+def stream():
+    async def go():
+        return [x async for x in gen.stream()]
+    return asyncio.run(go())
+
+def fetch():
+    async def go():
+        return await gen.fetch()
+    return asyncio.run(go())
+"""
+
+
+@pytest.fixture
+def lazy(shop):
+    (shop.path / "shop" / "gen.py").write_text(
+        "def rows():\n    yield 1\n\n"
+        "async def stream():\n    yield 1\n\n"
+        "async def fetch():\n    return 1\n")
+    (shop.path / "shop" / "lazy.py").write_text("import asyncio\n" + LAZY)
+    return shop
+
+
+@pytest.mark.parametrize("name", ["rows", "stream", "fetch"])
+@pytest.mark.parametrize("patch", [
+    "mock.patch('shop.gen.{0}', new_callable=mock.MagicMock, wraps=gen.{0})",
+    "mock.patch('shop.gen.{0}', new_callable=mock.MagicMock, side_effect=gen.{0})",
+    "mock.patch('shop.gen.{0}', new=lambda real=gen.{0}: real())",
+    "mock.patch('shop.gen.{0}', autospec=True, side_effect=gen.{0})",
+])
+def test_delegating_to_a_lazy_function_is_quiet(lazy, name, patch):
+    body = ("from shop import gen, lazy\ndef test_a():\n    with %s:\n        assert lazy.%s()\n"
+            % (patch.format(name), name))
+    run(lazy, body).assert_outcomes(passed=1, warnings=0)
+
+
+def test_a_missed_lazy_function_is_still_reported_beside_a_delegated_one(lazy):
+    body = ("from shop import gen, lazy\nreal = gen.rows\ndef test_a():\n"
+            "    with mock.patch('shop.gen.rows', wraps=real):\n"
+            "        first = gen.rows()\n        second = real()\n"
+            "        list(first)\n        lazy.consume(second)\n")
+    (lazy.path / "shop" / "lazy.py").write_text("def consume(it):\n    return list(it)\n")
+    result = run(lazy, body)
+    result.assert_outcomes(passed=1, warnings=1)
+    result.stdout.fnmatch_lines(["*'shop.gen.rows' missed*lazy.py:2 in consume*"])
+
+
 def test_patch_multiple(shop):
     result = run(shop, "def test_a():\n"
                  "    with mock.patch.multiple('shop.mail', SENT=[], send=mock.DEFAULT):\n"
