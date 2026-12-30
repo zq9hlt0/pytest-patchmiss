@@ -87,6 +87,28 @@ def test_stays_quiet(shop, body):
     result.stdout.no_fnmatch_line("*missed*")
 
 
+@pytest.mark.parametrize("body", [
+    # a later patch puts the real function back under the patched name
+    "def test_a():\n    real = mail.send\n    with mock.patch('shop.mail.send'):\n"
+    "        with mock.patch('shop.mail.send', real):\n            orders.place_order_late_bound()\n",
+    "def test_a(monkeypatch):\n    real = mail.send\n    monkeypatch.setattr(mail, 'send', None)\n"
+    "    monkeypatch.setattr(mail, 'send', real)\n    orders.place_order_late_bound()\n",
+    "def test_a(mocker=None):\n    real = mail.send\n    p = mock.patch.object(mail, 'send', lambda to: (\n"
+    "        mock.patch.object(mail, 'send', real).start(), real(to))[1])\n    p.start()\n"
+    "    orders.place_order_late_bound()\n    orders.place_order_late_bound()\n    mock.patch.stopall()\n    p.stop()\n",
+])
+def test_quiet_while_the_real_function_is_put_back(shop, body):
+    result = run(shop, body)
+    result.assert_outcomes(passed=1, warnings=0)
+
+
+def test_reports_again_once_the_inner_restore_ends(shop):
+    result = run(shop, "def test_a():\n    real = mail.send\n    with mock.patch('shop.mail.send'):\n"
+                 "        with mock.patch('shop.mail.send', real):\n            pass\n"
+                 "        orders.place_order()\n")
+    result.stdout.fnmatch_lines(["*'shop.mail.send' missed*in place_order*"])
+
+
 def test_builtin_function_imported_by_name(shop):
     result = run(shop, "def test_a():\n    with mock.patch('time.sleep'):\n        orders.wait()\n")
     result.stdout.fnmatch_lines(["*'time.sleep' missed*in wait*patch 'shop.orders.sleep'*"])

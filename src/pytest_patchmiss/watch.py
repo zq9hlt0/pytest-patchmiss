@@ -97,6 +97,7 @@ class _Watch:
     def __init__(self, target, owner, name, original, replacement):
         self.target = target
         self.owner = owner
+        self.name = name
         self.names = {name, getattr(original, "__name__", None)}
         self.partial = type(original) is functools.partial
         origin = _partial_origin(original) if self.partial else original
@@ -335,6 +336,9 @@ class Watcher:
                 self._record(watch, frame if event == "c_call" else frame.f_back)
 
     def _record(self, watch, caller):
+        current = vars(watch.owner).get(watch.name)
+        if getattr(current, "__func__", current) is watch.original:
+            return  # a later patch put the real one back for now
         while caller is not None and caller.f_code in watch.wrappers:
             caller = caller.f_back
         if caller is None or not self._is_product_code(caller, watch.target):
