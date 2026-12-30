@@ -92,6 +92,7 @@ class PatchMiss:
     def pytest_runtest_setup(self, item):
         self.watcher.drain()
         self.watcher.enabled = item.get_closest_marker("allow_real_calls") is None
+        self.watcher.rearm()
 
     @pytest.hookimpl(hookwrapper=True)
     def pytest_runtest_makereport(self, item, call):

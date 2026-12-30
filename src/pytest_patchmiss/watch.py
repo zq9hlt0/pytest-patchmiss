@@ -211,6 +211,11 @@ def watchable(owner, name, value):
     """
     if not isinstance(owner, (types.ModuleType, type)):
         return None
+    # pytest-mock patches the assert methods of mock itself for the whole
+    # session. Watching those would hold the profile hook for every test.
+    home = owner.__name__ if isinstance(owner, types.ModuleType) else owner.__module__
+    if home in ("unittest.mock", "mock.mock"):
+        return None
     value = getattr(value, "__func__", value)
     # An inherited static method has no receiver to judge by. A parent call
     # that merely passes this class or an instance first must not count.
@@ -333,8 +338,15 @@ class Watcher:
                     if called is watch.original:
                         self._record(watch, caller)
 
+    def rearm(self):
+        """Take the hook back if a test cleared it while a patch stayed active."""
+        if self.active:
+            self._install()
+
     def _install(self):
         if self._installed:
+            if sys.getprofile() is None:
+                sys.setprofile(self._profile)
             return
         if sys.getprofile() is not None:
             self.blocked = True  # another profiler owns the hook; leave it

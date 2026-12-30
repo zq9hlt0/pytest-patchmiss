@@ -72,7 +72,8 @@ you only meant to change what that library sees.
   thread pool that already existed, or `asyncio.run(f())` is not attributed to
   your code.
 - Functions defined inside other functions share one code object and are not
-  watched. Neither are patched classes or C types.
+  watched. Neither are patched classes or C types, or patches of `unittest.mock`
+  itself (`pytest-mock` keeps some in place for the whole run).
 - A function cached with `functools.lru_cache` or `functools.cache` is caught
   only when its body runs. A call answered from the cache is not seen, so a
   cache filled by an earlier test can hide a miss. A cache built next to the

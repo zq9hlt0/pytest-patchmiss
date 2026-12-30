@@ -191,6 +191,24 @@ def test_existing_profiler_is_left_alone(shop):
     result.stdout.fnmatch_lines(["*another profiler was active*"])
 
 
+def test_pytest_mock_session_patches_do_not_keep_the_hook(shop):
+    pytest.importorskip("pytest_mock")
+    result = run(shop, "import sys\ndef test_a():\n    assert sys.getprofile() is None\n"
+                 "    sys.setprofile(None)\n\n"
+                 "def test_b():\n    with mock.patch('shop.mail.send'):\n        orders.place_order()\n")
+    result.assert_outcomes(passed=2, warnings=1)
+    result.stdout.fnmatch_lines([MISSED])
+
+
+def test_hook_is_taken_back_under_a_longer_patch(shop):
+    result = run(shop, "import sys\n@pytest.fixture(scope='module')\ndef fake():\n"
+                 "    with mock.patch('shop.mail.send') as m:\n        yield m\n\n"
+                 "def test_a(fake):\n    sys.setprofile(None)\n\n"
+                 "def test_b(fake):\n    orders.place_order()\n")
+    result.assert_outcomes(passed=2, warnings=1)
+    result.stdout.fnmatch_lines([MISSED])
+
+
 def test_generators_and_coroutines(shop):
     (shop.path / "shop" / "gen.py").write_text(
         "def rows():\n    yield 1\n    yield 2\n\n"

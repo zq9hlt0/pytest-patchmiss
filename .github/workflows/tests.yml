@@ -19,5 +19,5 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
-      - run: python -m pip install . "${{ matrix.pytest }}"
+      - run: python -m pip install . "${{ matrix.pytest }}" pytest-mock
       - run: python -m pytest tests
